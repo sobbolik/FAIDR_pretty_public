@@ -27,6 +27,38 @@ def _load_features(path):
     return data.set_index("idr_name", drop=False)
 
 
+STABILITY_SCORE_EPS = 0.01  # avoids division blow-up when sd_beta == 0 (single nonzero rep)
+
+
+def _summarize_feature_importance(beta_reps, feature_names, eps=STABILITY_SCORE_EPS):
+    n_reps = beta_reps.shape[0]
+    rows = []
+    for j, name in enumerate(feature_names):
+        betas = beta_reps[:, j]
+        nonzero = np.abs(betas) > 0
+        nonzero_fraction = nonzero.sum() / n_reps
+        if nonzero.any():
+            nz = betas[nonzero]
+            mean_beta = float(nz.mean())
+            sd_beta = float(nz.std(ddof=1)) if nz.size > 1 else 0.0
+            selection_stability_score = nonzero_fraction * abs(mean_beta) / (sd_beta + eps)
+        else:
+            mean_beta = np.nan
+            sd_beta = np.nan
+            selection_stability_score = np.nan
+        rows.append({
+            "feature": name,
+            "nonzero_fraction": nonzero_fraction,
+            "mean_beta": mean_beta,
+            "sd_beta": sd_beta,
+            "selection_stability_score": selection_stability_score,
+            "beta_reps": ";".join(f"{b:.6g}" for b in betas),
+        })
+    return pd.DataFrame(rows).sort_values(
+        "selection_stability_score", ascending=False, na_position="last"
+    ).reset_index(drop=True)
+
+
 def run_faidr_cv(
     target_file,
     feature_type="evolutionary",
@@ -40,7 +72,7 @@ def run_faidr_cv(
     import rpy2.robjects.numpy2ri as numpy2ri
     from rpy2.robjects.packages import importr
     glmnet, pROC, base = importr("glmnet"), importr("pROC"), importr("base")
-    r_predict, r_coef, p2r = ro.r["predict"], ro.r["coef"], numpy2ri.py2rpy
+    r_predict, r_coef, r_as_matrix, r_weighted_mean_sd, p2r = ro.r["predict"], ro.r["coef"], ro.r["as.matrix"], ro.r("glmnet:::weighted_mean_sd"), numpy2ri.py2rpy
 
     target_file = Path(target_file)
     filename = Path(features_path) if features_path is not None else Path(FEATURE_DEFAULTS[feature_type])
@@ -62,6 +94,7 @@ def run_faidr_cv(
         gene2row[gene2idx[gene]].append(i)
 
     idr_index = data.index
+    feature_names = data.columns[1:].tolist()
     X = data.iloc[:, 1:].to_numpy(dtype=float)
     del data
 
@@ -81,13 +114,18 @@ def run_faidr_cv(
             multi.append(g + 1)
             initw[gene2row[g]] = 1 / len(gene2row[g])  # downweight them all equally
 
+    def _glmnet_train_xs(X_train_r, weights):
+        xs = np.asarray(r_weighted_mean_sd(X_train_r, p2r(weights)).rx2("sd"), dtype=float).ravel()
+        xs[xs == 0] = 1.0  # glmnet replaces zero-variance columns with sd=1 before scaling
+        return xs
+
     def _r_train_rows(train_ind):
         ro.r.assign("i_tr", ro.IntVector((np.asarray(train_ind, dtype=int) + 1).tolist()))
         return ro.r("X_faidr[i_tr,,drop=FALSE]"), ro.r("y_faidr[i_tr]")
 
     def fit_FAIDR(train_ind, initw, lam):
         X_train, y_train = _r_train_rows(train_ind)
-        w, z, pr, w1 = initw.copy(), None, None, None
+        w, z, pr, w1, glmnet_weights = initw.copy(), None, None, None, None
         mod = glmnet.glmnet(X_train, y_train, family="gaussian", weights=p2r(w[train_ind]))  # intial model
         for i in range(20):
             for j in range(5):  # M-step: fit the weighted logistic regression by iterative least squares
@@ -97,14 +135,15 @@ def run_faidr_cv(
                 w1[w1 == 0] = np.exp(-20)  # avoid 0s
                 z = pred_lin + (y - pr) / w1
                 mod = glmnet.glmnet(X_train, p2r(z[train_ind]), family="gaussian", weights=p2r((w1 * w)[train_ind]))
+                glmnet_weights = (w1 * w)[train_ind].copy()
             for g in multi:  # E-step: recalculate weights given latest model
                 rows = gene2row[g - 1]
                 w[rows] = y[rows] * pr[rows] + (1 - y[rows]) * (1 - pr[rows])
                 w[rows] = w[rows] / w[rows].sum()
-        return {"mod": mod, "pr": pr, "w": w, "w1": w1, "z": z}
+        return {"mod": mod, "pr": pr, "w": w, "w1": w1, "z": z, "glmnet_weights": glmnet_weights}
 
     lam, N_splits = 0.2, 6
-    Tstats = np.zeros((X.shape[1] + 1, 1))
+    beta_reps = np.zeros((N_reps, X.shape[1]))
     PostIDR, Pred, geney = np.zeros(len(X)), np.zeros(len(gene2row)), np.zeros(len(gene2row))
 
     IDR_level_pr = pd.DataFrame({"idr_name": targets["idr_name"].values, "pr": 0.0})
@@ -145,9 +184,9 @@ def run_faidr_cv(
         roc_cv_curves.append((fpr[order], tpr[order]))
 
     fig, ax = plt.subplots(figsize=(3.42, 3.42))
-    ax.plot([0, 1], [0, 1], color='#aaaaaa', linewidth=0.75, linestyle='--', zorder=0)
+    ax.plot([0, 1], [0, 1], color="#aaaaaa", linewidth=0.75, linestyle="--", zorder=0)
     for fpr, tpr in roc_cv_curves:
-        ax.plot(fpr, tpr, color='#2166ac', alpha=0.15, linewidth=0.6)
+        ax.plot(fpr, tpr, color="#2166ac", alpha=0.15, linewidth=0.6)
     ax.set_xlabel("False positive rate")
     ax.set_ylabel("True positive rate")
     ax.set_title(f"CV ROC — {N_reps} reps  |  mean AUC = {auc_cv_reps.mean():.3f}")
@@ -165,19 +204,16 @@ def run_faidr_cv(
         gene_neg = np.array(base.sample(ro.IntVector(np.where(geney == 0)[0] + 1), size=int(geney.sum() * Balance)), dtype=int) - 1
         train = np.concatenate([train_pos, np.concatenate([gene2row[g] for g in gene_neg])])
         fit = fit_FAIDR(train, initw, lam)
-        mod, pr, w, w1, z = fit["mod"], fit["pr"], fit["w"], fit["w1"], fit["z"]
+        mod, pr, w, w1, glmnet_weights = fit["mod"], fit["pr"], fit["w"], fit["w1"], fit["glmnet_weights"]
         for g in multi:  # final weights using a formula that doesn't depend on y
             rows = gene2row[g - 1]
             w[rows] = (pr[rows] + 0.05) / (pr[rows] + 0.05).sum()
         PostIDR = w
         for g in range(len(gene2row)):
             Pred[g] = np.sum(pr[gene2row[g]] * w[gene2row[g]])
-        cols = np.abs(np.asarray(r_coef(mod, s=lam)).ravel()[1:]) > 0
-        if cols.sum() > 0:
-            subX = X[:, cols]
-            ro.r.assign("z_glm", z); ro.r.assign("subX_glm", subX); ro.r.assign("w_glm", w * w1)
-            tstats = np.asarray(ro.r("summary(glm(z_glm ~ subX_glm, weights=w_glm))$coefficients[,3]"), dtype=float).ravel()
-            Tstats[np.concatenate([[0], np.where(cols)[0] + 1]), 0] = tstats
+        X_train_r, _ = _r_train_rows(train)
+        beta_raw = np.asarray(r_as_matrix(r_coef(mod, s=lam)), dtype=float).ravel()[1:]
+        beta_reps[rep] = beta_raw * _glmnet_train_xs(X_train_r, glmnet_weights)
         roc_train = pROC.roc(p2r(y[train].astype(float)), p2r(pr[train].astype(float)), quiet=True)
         classi_info[0, 4] = float(classi_info[0, 4]) + float(np.asarray(pROC.auc(roc_train)).ravel()[0]) / N_reps
         specificities, thresholds = np.asarray(roc_train.rx2("specificities"), dtype=float), np.asarray(roc_train.rx2("thresholds"), dtype=float)
@@ -199,11 +235,13 @@ def run_faidr_cv(
         "mean_probability": IDR_level_pr["pr"],
         "consistency_fraction": IDR_level_pred_counts["pred"],
     })
+    feature_importance = _summarize_feature_importance(beta_reps, feature_names)
 
     out_dir = Path("FAIDR_output") / category_name
     out_dir.mkdir(parents=True, exist_ok=True)
     classi_info_df.to_csv(out_dir / "run_summary.tsv", sep="\t", index=False)
     idr_results.to_csv(out_dir / "idr_predictions.tsv", sep="\t", index=False)
+    feature_importance.to_csv(out_dir / "feature_importance.tsv", sep="\t", index=False)
     idr_results_filtered = idr_results[idr_results["consistency_fraction"] >= consistency_cutoff]
     filtered_path = out_dir / f"idr_predictions_consistency_{consistency_cutoff:g}.tsv"
     idr_results_filtered.to_csv(filtered_path, sep="\t", index=False)
@@ -212,6 +250,7 @@ def run_faidr_cv(
         "classi_info": classi_info_df,
         "idr_results": idr_results,
         "idr_results_filtered": idr_results_filtered,
+        "feature_importance": feature_importance,
         "out_dir": out_dir,
     }
 

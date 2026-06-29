@@ -106,13 +106,8 @@ def run_faidr_cv(
     ro.r.assign("y_faidr", ro.FloatVector(y))
     X_r = ro.r["X_faidr"]
 
-    initw = np.zeros(len(X))  # will store initial weights
-    multi = []
-    for g in range(len(gene2row)):
-        initw[gene2row[g][0]] = 1
-        if len(gene2row[g]) > 1:  # if there is more than one idr for this gene ...
-            multi.append(g + 1)
-            initw[gene2row[g]] = 1 / len(gene2row[g])  # downweight them all equally
+    def _e_step_weights(pr):
+        return y * pr + (1 - y) * (1 - pr)
 
     def _glmnet_train_xs(X_train_r, weights):
         xs = np.asarray(r_weighted_mean_sd(X_train_r, p2r(weights)).rx2("sd"), dtype=float).ravel()
@@ -123,10 +118,15 @@ def run_faidr_cv(
         ro.r.assign("i_tr", ro.IntVector((np.asarray(train_ind, dtype=int) + 1).tolist()))
         return ro.r("X_faidr[i_tr,,drop=FALSE]"), ro.r("y_faidr[i_tr]")
 
-    def fit_FAIDR(train_ind, initw, lam):
+    def fit_FAIDR(train_ind, lam):
         X_train, y_train = _r_train_rows(train_ind)
-        w, z, pr, w1, glmnet_weights = initw.copy(), None, None, None, None
-        mod = glmnet.glmnet(X_train, y_train, family="gaussian", weights=p2r(w[train_ind]))  # intial model
+        z, pr, w, w1, glmnet_weights = None, None, None, None, None
+
+        # Warm start: unweighted glmnet, then E-step sets w from features (no preset initw)
+        mod = glmnet.glmnet(X_train, y_train, family="gaussian")
+        pr = 1 / (1 + np.exp(-np.asarray(r_predict(mod, X_r, s=lam)).ravel()))
+        w = _e_step_weights(pr)
+
         for i in range(20):
             for j in range(5):  # M-step: fit the weighted logistic regression by iterative least squares
                 pred_lin = np.asarray(r_predict(mod, X_r, s=lam)).ravel()
@@ -136,10 +136,7 @@ def run_faidr_cv(
                 z = pred_lin + (y - pr) / w1
                 mod = glmnet.glmnet(X_train, p2r(z[train_ind]), family="gaussian", weights=p2r((w1 * w)[train_ind]))
                 glmnet_weights = (w1 * w)[train_ind].copy()
-            for g in multi:  # E-step: recalculate weights given latest model
-                rows = gene2row[g - 1]
-                w[rows] = y[rows] * pr[rows] + (1 - y[rows]) * (1 - pr[rows])
-                w[rows] = w[rows] / w[rows].sum()
+            w = _e_step_weights(pr) # E-step: recalculate weights given latest model
         return {"mod": mod, "pr": pr, "w": w, "w1": w1, "z": z, "glmnet_weights": glmnet_weights}
 
     lam, N_splits = 0.2, 6
@@ -172,7 +169,7 @@ def run_faidr_cv(
             neg_genes = np.array(base.sample(ro.IntVector(np.intersect1d(np.where(geney == 0)[0] + 1, not_split)), size=int(geney[not_split - 1].sum() * Balance)), dtype=int)
             train_neg = np.concatenate([gene2row[g - 1] for g in neg_genes])
             train = np.concatenate([train_pos, train_neg])
-            split_fit = fit_FAIDR(train, initw, lam)
+            split_fit = fit_FAIDR(train, lam)
             split_pr = 1 / (1 + np.exp(-np.asarray(r_predict(split_fit["mod"], X_r, s=lam)).ravel()))
             unbiased_pr[test_pos], unbiased_pr[test_neg] = split_pr[test_pos], split_pr[test_neg]
         mask = ~np.isnan(unbiased_pr)
@@ -203,14 +200,15 @@ def run_faidr_cv(
         train_pos = np.where(y == 1)[0]  # use all the positives
         gene_neg = np.array(base.sample(ro.IntVector(np.where(geney == 0)[0] + 1), size=int(geney.sum() * Balance)), dtype=int) - 1
         train = np.concatenate([train_pos, np.concatenate([gene2row[g] for g in gene_neg])])
-        fit = fit_FAIDR(train, initw, lam)
+        fit = fit_FAIDR(train, lam)
         mod, pr, w, w1, glmnet_weights = fit["mod"], fit["pr"], fit["w"], fit["w1"], fit["glmnet_weights"]
-        for g in multi:  # final weights using a formula that doesn't depend on y
-            rows = gene2row[g - 1]
-            w[rows] = (pr[rows] + 0.05) / (pr[rows] + 0.05).sum()
-        PostIDR = w
-        for g in range(len(gene2row)):
-            Pred[g] = np.sum(pr[gene2row[g]] * w[gene2row[g]])
+        # for g in multi:  # final weights using a formula that doesn't depend on y
+        #     rows = gene2row[g - 1]
+        #     w[rows] = (pr[rows] + 0.05) / (pr[rows] + 0.05).sum()
+
+        # PostIDR = w
+        # for g in range(len(gene2row)):
+        #     Pred[g] = np.sum(pr[gene2row[g]] * w[gene2row[g]])
         X_train_r, _ = _r_train_rows(train)
         beta_raw = np.asarray(r_as_matrix(r_coef(mod, s=lam)), dtype=float).ravel()[1:]
         beta_reps[rep] = beta_raw * _glmnet_train_xs(X_train_r, glmnet_weights)
@@ -221,13 +219,15 @@ def run_faidr_cv(
         classi_info[0, 2] = float(classi_info[0, 2]) + len(np.intersect1d(np.where(y == 1)[0], np.where(pr > thresh)[0])) / N_reps
         classi_info[0, 3] = float(classi_info[0, 3]) + len(np.intersect1d(np.where(y == 0)[0], np.where(pr > thresh)[0])) / N_reps
         classi_info[0, 1] = float(classi_info[0, 1]) + thresh / N_reps
-        prot_idx = np.concatenate([np.where(geney == 1)[0], gene_neg])
-        classi_info[0, 5] = float(classi_info[0, 5]) + float(np.asarray(pROC.auc(pROC.roc(p2r(geney[prot_idx].astype(float)), p2r(Pred[prot_idx].astype(float)), quiet=True))).ravel()[0]) / N_reps
+        # prot_idx = np.concatenate([np.where(geney == 1)[0], gene_neg])
+        # classi_info[0, 5] = float(classi_info[0, 5]) + float(np.asarray(pROC.auc(pROC.roc(p2r(geney[prot_idx].astype(float)), p2r(Pred[prot_idx].astype(float)), quiet=True))).ravel()[0]) / N_reps
         IDR_level_pr["pr"] = IDR_level_pr["pr"] + pr / N_reps
         IDR_level_pred_counts["pred"] = IDR_level_pred_counts["pred"] + (pr > thresh) / N_reps
 
     classi_info[0, 6] = y.sum()
-    classi_info_df = pd.DataFrame([classi_info[0]], columns=["category", "thresh", "above_thresh_in_annotated", "above_thresh_not_in_annotated", "IDR_AUC_train", "Prot_AUC_train", "N_annotated_IDRs"])
+    classi_info_df = pd.DataFrame([classi_info[0]], columns=["category", "thresh", "above_thresh_in_annotated", "above_thresh_not_in_annotated", "IDR_AUC_train", 
+    # "Prot_AUC_train",
+     "N_annotated_IDRs"])
 
     idr_results = pd.DataFrame({
         "uniprot_accession": [uniprot_from_idr(x) for x in IDR_level_pr["idr_name"]],

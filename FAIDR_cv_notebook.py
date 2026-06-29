@@ -225,9 +225,12 @@ def run_faidr_cv(
         IDR_level_pred_counts["pred"] = IDR_level_pred_counts["pred"] + (pr > thresh) / N_reps
 
     classi_info[0, 6] = y.sum()
-    classi_info_df = pd.DataFrame([classi_info[0]], columns=["category", "thresh", "above_thresh_in_annotated", "above_thresh_not_in_annotated", "IDR_AUC_train", 
-    # "Prot_AUC_train",
-     "N_annotated_IDRs"])
+    classi_info_df = pd.DataFrame([classi_info[0]], columns=[
+        "category", "thresh", "above_thresh_in_annotated",
+        "above_thresh_not_in_annotated", "IDR_AUC_train", "Prot_AUC_train",
+        "N_annotated_IDRs",
+    ])
+    classi_info_df = classi_info_df.drop(columns=["Prot_AUC_train"])
 
     idr_results = pd.DataFrame({
         "uniprot_accession": [uniprot_from_idr(x) for x in IDR_level_pr["idr_name"]],

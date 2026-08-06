@@ -64,7 +64,7 @@ def run_faidr_cv(
     feature_type="evolutionary",
     features_path=None,
     specificity=0.99,
-    n_reps=100,
+    n_reps_cv=100,
     consistency_cutoff=0.5,
     show_progress=False,
 ):
@@ -77,7 +77,7 @@ def run_faidr_cv(
     target_file = Path(target_file)
     filename = Path(features_path) if features_path is not None else Path(FEATURE_DEFAULTS[feature_type])
 
-    N_reps = int(n_reps if os.environ.get("N_REPS", "") == "" else os.environ.get("N_REPS", n_reps))
+    N_reps_cv = int(n_reps_cv if os.environ.get("N_REPS_CV", "") == "" else os.environ.get("N_REPS_CV", n_reps_cv))
     Balance, Specificity = 3, float(specificity)
     consistency_cutoff = float(consistency_cutoff)
 
@@ -145,7 +145,8 @@ def run_faidr_cv(
         return {"mod": mod, "pr": pr, "w": w, "w1": w1, "z": z, "glmnet_weights": glmnet_weights}
 
     lam, N_splits = 0.2, 6
-    beta_reps = np.zeros((N_reps, X.shape[1]))
+    N_reps_final = 100  # fixed — final per-IDR predictions always average over 100 reps, not user-configurable
+    beta_reps = np.zeros((N_reps_final, X.shape[1]))
     PostIDR, Pred, geney = np.zeros(len(X)), np.zeros(len(gene2row)), np.zeros(len(gene2row))
 
     IDR_level_pr = pd.DataFrame({"idr_name": targets["idr_name"].values, "pr": 0.0})
@@ -155,9 +156,9 @@ def run_faidr_cv(
     for g in range(len(gene2row)):
         geney[g] = y[gene2row[g][0]]
 
-    auc_cv_reps = np.zeros(N_reps)
+    auc_cv_reps = np.zeros(N_reps_cv)
     roc_cv_curves = []
-    cv_reps = range(N_reps)
+    cv_reps = range(N_reps_cv)
     if show_progress:
         from tqdm.auto import tqdm
         cv_reps = tqdm(cv_reps, desc="Step 1/2 — Cross-validation (ROC / AUC)", unit="run")
@@ -191,13 +192,13 @@ def run_faidr_cv(
         ax.plot(fpr, tpr, color="#2166ac", alpha=0.15, linewidth=0.6)
     ax.set_xlabel("False positive rate")
     ax.set_ylabel("True positive rate")
-    ax.set_title(f"CV ROC — {N_reps} reps  |  mean AUC = {auc_cv_reps.mean():.3f}")
+    ax.set_title(f"CV ROC — {N_reps_cv} reps  |  mean AUC = {auc_cv_reps.mean():.3f}")
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     fig.tight_layout()
     plt.show()
 
-    final_reps = range(N_reps)
+    final_reps = range(N_reps_final)
     if show_progress:
         from tqdm.auto import tqdm
         final_reps = tqdm(final_reps, desc="Step 2/2 — Final training (IDR predictions)", unit="run")
@@ -218,16 +219,16 @@ def run_faidr_cv(
         beta_raw = np.asarray(r_as_matrix(r_coef(mod, s=lam)), dtype=float).ravel()[1:]
         beta_reps[rep] = beta_raw * _glmnet_train_xs(X_train_r, glmnet_weights)
         roc_train = pROC.roc(p2r(y[train].astype(float)), p2r(pr[train].astype(float)), quiet=True)
-        classi_info[0, 4] = float(classi_info[0, 4]) + float(np.asarray(pROC.auc(roc_train)).ravel()[0]) / N_reps
+        classi_info[0, 4] = float(classi_info[0, 4]) + float(np.asarray(pROC.auc(roc_train)).ravel()[0]) / N_reps_final
         specificities, thresholds = np.asarray(roc_train.rx2("specificities"), dtype=float), np.asarray(roc_train.rx2("thresholds"), dtype=float)
         thresh = thresholds[np.where(specificities > Specificity)[0].min()]
-        classi_info[0, 2] = float(classi_info[0, 2]) + len(np.intersect1d(np.where(y == 1)[0], np.where(pr > thresh)[0])) / N_reps
-        classi_info[0, 3] = float(classi_info[0, 3]) + len(np.intersect1d(np.where(y == 0)[0], np.where(pr > thresh)[0])) / N_reps
-        classi_info[0, 1] = float(classi_info[0, 1]) + thresh / N_reps
+        classi_info[0, 2] = float(classi_info[0, 2]) + len(np.intersect1d(np.where(y == 1)[0], np.where(pr > thresh)[0])) / N_reps_final
+        classi_info[0, 3] = float(classi_info[0, 3]) + len(np.intersect1d(np.where(y == 0)[0], np.where(pr > thresh)[0])) / N_reps_final
+        classi_info[0, 1] = float(classi_info[0, 1]) + thresh / N_reps_final
         # prot_idx = np.concatenate([np.where(geney == 1)[0], gene_neg])
-        # classi_info[0, 5] = float(classi_info[0, 5]) + float(np.asarray(pROC.auc(pROC.roc(p2r(geney[prot_idx].astype(float)), p2r(Pred[prot_idx].astype(float)), quiet=True))).ravel()[0]) / N_reps
-        IDR_level_pr["pr"] = IDR_level_pr["pr"] + pr / N_reps
-        IDR_level_pred_counts["pred"] = IDR_level_pred_counts["pred"] + (pr > thresh) / N_reps
+        # classi_info[0, 5] = float(classi_info[0, 5]) + float(np.asarray(pROC.auc(pROC.roc(p2r(geney[prot_idx].astype(float)), p2r(Pred[prot_idx].astype(float)), quiet=True))).ravel()[0]) / N_reps_final
+        IDR_level_pr["pr"] = IDR_level_pr["pr"] + pr / N_reps_final
+        IDR_level_pred_counts["pred"] = IDR_level_pred_counts["pred"] + (pr > thresh) / N_reps_final
 
     classi_info[0, 6] = y.sum()
     classi_info_df = pd.DataFrame([classi_info[0]], columns=[
@@ -274,7 +275,7 @@ if __name__ == "__main__":
     parser.add_argument("--feature-type", choices=sorted(FEATURE_DEFAULTS), default="evolutionary")
     parser.add_argument("--features-path", default=None)
     parser.add_argument("--specificity", type=float, default=0.99)
-    parser.add_argument("--n-reps", type=int, default=100)
+    parser.add_argument("--n-reps-cv", type=int, default=100)
     parser.add_argument("--consistency-cutoff", type=float, default=0.5)
     args = parser.parse_args()
     run_faidr_cv(
@@ -282,6 +283,6 @@ if __name__ == "__main__":
         feature_type=args.feature_type,
         features_path=args.features_path,
         specificity=args.specificity,
-        n_reps=args.n_reps,
+        n_reps_cv=args.n_reps_cv,
         consistency_cutoff=args.consistency_cutoff,
     )

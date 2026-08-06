@@ -136,6 +136,11 @@ def run_faidr_cv(
                 z = pred_lin + (y - pr) / w1
                 mod = glmnet.glmnet(X_train, p2r(z[train_ind]), family="gaussian", weights=p2r((w1 * w)[train_ind]))
                 glmnet_weights = (w1 * w)[train_ind].copy()
+            # refresh pr/w1 from the mod just fit above — the loop's last pr is one IRLS step stale
+            pred_lin = np.asarray(r_predict(mod, X_r, s=lam)).ravel()
+            pr = 1 / (1 + np.exp(-pred_lin))
+            w1 = pr * (1 - pr)
+            w1[w1 == 0] = np.exp(-20)  # avoid 0s
             w = _e_step_weights(pr) # E-step: recalculate weights given latest model
         return {"mod": mod, "pr": pr, "w": w, "w1": w1, "z": z, "glmnet_weights": glmnet_weights}
 

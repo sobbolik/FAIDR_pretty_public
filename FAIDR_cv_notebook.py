@@ -237,6 +237,7 @@ def run_faidr_cv(
         "idr_name": IDR_level_pr["idr_name"],
         "mean_probability": IDR_level_pr["pr"],
         "consistency_fraction": IDR_level_pred_counts["pred"],
+        "initially_annotated_positive": np.where(y == 1, "yes", "no"),
     })
     feature_importance = _summarize_feature_importance(beta_reps, feature_names)
 

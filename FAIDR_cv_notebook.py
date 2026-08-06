@@ -230,7 +230,9 @@ def run_faidr_cv(
         "above_thresh_not_in_annotated", "IDR_AUC_train", "Prot_AUC_train",
         "N_annotated_IDRs",
     ])
-    classi_info_df = classi_info_df.drop(columns=["Prot_AUC_train"])
+    classi_info_df = classi_info_df.drop(columns=[
+        "Prot_AUC_train", "above_thresh_in_annotated", "above_thresh_not_in_annotated",
+    ])
 
     idr_results = pd.DataFrame({
         "uniprot_accession": [uniprot_from_idr(x) for x in IDR_level_pr["idr_name"]],

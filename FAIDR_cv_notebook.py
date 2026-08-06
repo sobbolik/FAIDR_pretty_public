@@ -128,7 +128,7 @@ def run_faidr_cv(
         w = _e_step_weights(pr)
 
         for i in range(20):
-            for j in range(5):  # M-step: fit the weighted logistic regression by iterative least squares
+            for j in range(3):  # M-step: fit the weighted logistic regression by iterative least squares
                 pred_lin = np.asarray(r_predict(mod, X_r, s=lam)).ravel()
                 pr = 1 / (1 + np.exp(-pred_lin))
                 w1 = pr * (1 - pr)

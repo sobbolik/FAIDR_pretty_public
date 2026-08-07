@@ -28,6 +28,7 @@ def _load_features(path):
 
 
 STABILITY_SCORE_EPS = 0.01  # avoids division blow-up when sd_beta == 0 (single nonzero rep)
+PR_EPS = 1e-10  # clip IRLS pr away from 0/1 so w1 = pr*(1-pr) can't underflow and blow up z
 
 
 def _summarize_feature_importance(beta_reps, feature_names, eps=STABILITY_SCORE_EPS):
@@ -124,23 +125,21 @@ def run_faidr_cv(
 
         # Warm start: unweighted glmnet, then E-step sets w from features (no preset initw)
         mod = glmnet.glmnet(X_train, y_train, family="gaussian")
-        pr = 1 / (1 + np.exp(-np.asarray(r_predict(mod, X_r, s=lam)).ravel()))
+        pr = np.clip(1 / (1 + np.exp(-np.asarray(r_predict(mod, X_r, s=lam)).ravel())), PR_EPS, 1 - PR_EPS)
         w = _e_step_weights(pr)
 
         for i in range(20):
             for j in range(3):  # M-step: fit the weighted logistic regression by iterative least squares
                 pred_lin = np.asarray(r_predict(mod, X_r, s=lam)).ravel()
-                pr = 1 / (1 + np.exp(-pred_lin))
+                pr = np.clip(1 / (1 + np.exp(-pred_lin)), PR_EPS, 1 - PR_EPS)
                 w1 = pr * (1 - pr)
-                w1[w1 == 0] = np.exp(-20)  # avoid 0s
                 z = pred_lin + (y - pr) / w1
                 mod = glmnet.glmnet(X_train, p2r(z[train_ind]), family="gaussian", weights=p2r((w1 * w)[train_ind]))
                 glmnet_weights = (w1 * w)[train_ind].copy()
             # refresh pr/w1 from the mod just fit above — the loop's last pr is one IRLS step stale
             pred_lin = np.asarray(r_predict(mod, X_r, s=lam)).ravel()
-            pr = 1 / (1 + np.exp(-pred_lin))
+            pr = np.clip(1 / (1 + np.exp(-pred_lin)), PR_EPS, 1 - PR_EPS)
             w1 = pr * (1 - pr)
-            w1[w1 == 0] = np.exp(-20)  # avoid 0s
             w = _e_step_weights(pr) # E-step: recalculate weights given latest model
         return {"mod": mod, "pr": pr, "w": w, "w1": w1, "z": z, "glmnet_weights": glmnet_weights}
 

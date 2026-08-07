@@ -29,6 +29,12 @@ def _load_features(path):
 
 STABILITY_SCORE_EPS = 0.01  # avoids division blow-up when sd_beta == 0 (single nonzero rep)
 PR_EPS = 1e-10  # clip IRLS pr away from 0/1 so w1 = pr*(1-pr) can't underflow and blow up z
+PRED_LIN_CLIP = 700  # np.exp overflows above this magnitude; clip pred_lin before exp, not after
+
+
+def _sigmoid(pred_lin, eps=PR_EPS):
+    pred_lin = np.clip(pred_lin, -PRED_LIN_CLIP, PRED_LIN_CLIP)
+    return np.clip(1 / (1 + np.exp(-pred_lin)), eps, 1 - eps)
 
 
 def _summarize_feature_importance(beta_reps, feature_names, eps=STABILITY_SCORE_EPS):
@@ -125,20 +131,20 @@ def run_faidr_cv(
 
         # Warm start: unweighted glmnet, then E-step sets w from features (no preset initw)
         mod = glmnet.glmnet(X_train, y_train, family="gaussian")
-        pr = np.clip(1 / (1 + np.exp(-np.asarray(r_predict(mod, X_r, s=lam)).ravel())), PR_EPS, 1 - PR_EPS)
+        pr = _sigmoid(np.asarray(r_predict(mod, X_r, s=lam)).ravel())
         w = _e_step_weights(pr)
 
         for i in range(20):
             for j in range(3):  # M-step: fit the weighted logistic regression by iterative least squares
                 pred_lin = np.asarray(r_predict(mod, X_r, s=lam)).ravel()
-                pr = np.clip(1 / (1 + np.exp(-pred_lin)), PR_EPS, 1 - PR_EPS)
+                pr = _sigmoid(pred_lin)
                 w1 = pr * (1 - pr)
                 z = pred_lin + (y - pr) / w1
                 mod = glmnet.glmnet(X_train, p2r(z[train_ind]), family="gaussian", weights=p2r((w1 * w)[train_ind]))
                 glmnet_weights = (w1 * w)[train_ind].copy()
             # refresh pr/w1 from the mod just fit above — the loop's last pr is one IRLS step stale
             pred_lin = np.asarray(r_predict(mod, X_r, s=lam)).ravel()
-            pr = np.clip(1 / (1 + np.exp(-pred_lin)), PR_EPS, 1 - PR_EPS)
+            pr = _sigmoid(pred_lin)
             w1 = pr * (1 - pr)
             w = _e_step_weights(pr) # E-step: recalculate weights given latest model
         return {"mod": mod, "pr": pr, "w": w, "w1": w1, "z": z, "glmnet_weights": glmnet_weights}
@@ -175,7 +181,7 @@ def run_faidr_cv(
             train_neg = np.concatenate([gene2row[g - 1] for g in neg_genes])
             train = np.concatenate([train_pos, train_neg])
             split_fit = fit_FAIDR(train, lam)
-            split_pr = 1 / (1 + np.exp(-np.asarray(r_predict(split_fit["mod"], X_r, s=lam)).ravel()))
+            split_pr = _sigmoid(np.asarray(r_predict(split_fit["mod"], X_r, s=lam)).ravel())
             unbiased_pr[test_pos], unbiased_pr[test_neg] = split_pr[test_pos], split_pr[test_neg]
         mask = ~np.isnan(unbiased_pr)
         roc_cv = pROC.roc(p2r(y[mask].astype(float)), p2r(unbiased_pr[mask].astype(float)), quiet=True)

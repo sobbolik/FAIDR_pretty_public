@@ -129,12 +129,6 @@ def run_faidr_cv(
         X_train, y_train = _r_train_rows(train_ind)
         z, pr, w, w1, glmnet_weights = None, None, None, None, None
 
-        # Every glmnet fit below is only ever queried at s=lam (see r_predict/r_coef calls
-        # throughout this module) — fit that single lambda directly instead of the default
-        # ~100-value path. Fitting the full path wastes work on lambdas we never use and, for
-        # the extreme weights/response this IRLS produces near class separation, the small-lambda
-        # tail of that path can fail to converge (glmnet C++ "Convergence ... not reached"),
-        # silently truncating the path before it reaches our target lam and corrupting predict().
         lam_r = ro.FloatVector([lam])
 
         # Warm start: unweighted glmnet, then E-step sets w from features (no preset initw)

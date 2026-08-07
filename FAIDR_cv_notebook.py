@@ -64,7 +64,7 @@ def run_faidr_cv(
     feature_type="evolutionary",
     features_path=None,
     specificity=0.99,
-    n_reps_cv=100,
+    n_reps_cv=20,
     consistency_cutoff=0.5,
     show_progress=False,
 ):

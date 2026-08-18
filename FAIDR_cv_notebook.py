@@ -74,12 +74,13 @@ def run_faidr_cv(
     n_reps_cv=20,
     consistency_cutoff=0.5,
     show_progress=False,
+    save_models=True,
 ):
     import rpy2.robjects as ro
     import rpy2.robjects.numpy2ri as numpy2ri
     from rpy2.robjects.packages import importr
     glmnet, pROC, base = importr("glmnet"), importr("pROC"), importr("base")
-    r_predict, r_coef, r_as_matrix, r_weighted_mean_sd, p2r = ro.r["predict"], ro.r["coef"], ro.r["as.matrix"], ro.r("glmnet:::weighted_mean_sd"), numpy2ri.py2rpy
+    r_predict, r_coef, r_as_matrix, r_weighted_mean_sd, r_save_rds, p2r = ro.r["predict"], ro.r["coef"], ro.r["as.matrix"], ro.r("glmnet:::weighted_mean_sd"), ro.r["saveRDS"], numpy2ri.py2rpy
 
     target_file = Path(target_file)
     filename = Path(features_path) if features_path is not None else Path(FEATURE_DEFAULTS[feature_type])
@@ -108,6 +109,10 @@ def run_faidr_cv(
     targets = pd.read_csv(target_file, sep="\t").set_index("idr_name", drop=False).loc[idr_index]
     y = targets.iloc[:, 1].to_numpy(dtype=float)
     category_name = re.sub(r"\.(txt|tsv)$", "", target_file.name)
+
+    out_dir = Path("FAIDR_output") / category_name
+    models_dir = out_dir / "models"
+    (models_dir if save_models else out_dir).mkdir(parents=True, exist_ok=True)
 
     ro.r.assign("X_faidr", ro.r.matrix(ro.FloatVector(X.ravel()), nrow=X.shape[0], ncol=X.shape[1], byrow=True))
     ro.r.assign("y_faidr", ro.FloatVector(y))
@@ -209,6 +214,7 @@ def run_faidr_cv(
     if show_progress:
         from tqdm.auto import tqdm
         final_reps = tqdm(final_reps, desc="Step 2/2 — Final training (IDR predictions)", unit="run")
+    model_records = []
     for rep in final_reps:
         train_pos = np.where(y == 1)[0]  # use all the positives
         gene_neg = np.array(base.sample(ro.IntVector(np.where(geney == 0)[0] + 1), size=int(geney.sum() * Balance)), dtype=int) - 1
@@ -232,6 +238,10 @@ def run_faidr_cv(
         classi_info[0, 2] = float(classi_info[0, 2]) + len(np.intersect1d(np.where(y == 1)[0], np.where(pr > thresh)[0])) / N_reps_final
         classi_info[0, 3] = float(classi_info[0, 3]) + len(np.intersect1d(np.where(y == 0)[0], np.where(pr > thresh)[0])) / N_reps_final
         classi_info[0, 1] = float(classi_info[0, 1]) + thresh / N_reps_final
+        if save_models:
+            model_path = models_dir / f"rep_{rep:03d}.rds"
+            r_save_rds(mod, file=str(model_path))
+            model_records.append({"rep": rep, "thresh": thresh, "lam": lam, "model_file": model_path.relative_to(out_dir).as_posix()})
         # prot_idx = np.concatenate([np.where(geney == 1)[0], gene_neg])
         # classi_info[0, 5] = float(classi_info[0, 5]) + float(np.asarray(pROC.auc(pROC.roc(p2r(geney[prot_idx].astype(float)), p2r(Pred[prot_idx].astype(float)), quiet=True))).ravel()[0]) / N_reps_final
         IDR_level_pr["pr"] = IDR_level_pr["pr"] + pr / N_reps_final
@@ -256,8 +266,9 @@ def run_faidr_cv(
     })
     feature_importance = _summarize_feature_importance(beta_reps, feature_names)
 
-    out_dir = Path("FAIDR_output") / category_name
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if save_models:
+        pd.DataFrame(model_records).to_csv(out_dir / "model_thresholds.tsv", sep="\t", index=False)
+
     classi_info_df.to_csv(out_dir / "run_summary.tsv", sep="\t", index=False)
     idr_results.to_csv(out_dir / "idr_predictions.tsv", sep="\t", index=False)
     feature_importance.to_csv(out_dir / "feature_importance.tsv", sep="\t", index=False)
